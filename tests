@@ -1,0 +1,130 @@
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from bot import (
+    BotConfig,
+    _build_main_reply_keyboard,
+    handle_other_text,
+    makecode_command,
+    redeem_command,
+)
+from storage import RequestStore
+
+
+def _make_update(user_id: int, text: str = "", full_name: str = "Test User", username: str = "testuser"):
+    message = SimpleNamespace(
+        text=text,
+        chat_id=user_id,
+        message_id=100,
+        reply_to_message=None,
+        from_user=SimpleNamespace(
+            id=user_id,
+            first_name=full_name.split()[0],
+            full_name=full_name,
+            username=username,
+        ),
+        reply_text=AsyncMock(),
+    )
+    return SimpleNamespace(
+        message=message,
+        effective_chat=SimpleNamespace(id=user_id),
+        effective_user=message.from_user,
+    )
+
+
+def _make_context(store: RequestStore, admin_id: int = 999, args=None):
+    config = BotConfig(token="123:ABC", admin_chat_id=admin_id)
+    return SimpleNamespace(
+        bot_data={"config": config, "store": store, "verified_users": {}},
+        user_data={},
+        args=args or [],
+        bot=SimpleNamespace(send_message=AsyncMock()),
+    )
+
+
+def test_store_create_and_redeem_code(tmp_path):
+    store_file = tmp_path / "requests.json"
+    store = RequestStore(store_file)
+
+    rec = store.create_redeem_code(credits=7, created_by=999)
+    assert rec["code"].startswith("ASTRA-")
+    assert rec["credits"] == 7
+    assert rec["claimed_by"] is None
+
+    # Reload from disk to verify persistence
+    reloaded = RequestStore(store_file)
+    ok, status, added = reloaded.redeem_code(rec["code"].lower(), user_id=42)
+    assert (ok, status, added) == (True, "claimed", 7)
+    assert reloaded.get_credits(42) == 7
+
+    # Second claim fails
+    ok2, status2, added2 = reloaded.redeem_code(rec["code"], user_id=43)
+    assert (ok2, status2, added2) == (False, "already_claimed", 0)
+    assert reloaded.get_credits(43) == 0
+
+    # Invalid code fails
+    ok3, status3, added3 = reloaded.redeem_code("NO-SUCH-CODE", user_id=43)
+    assert (ok3, status3, added3) == (False, "invalid", 0)
+
+
+def test_store_custom_code_and_validation(tmp_path):
+    store = RequestStore(tmp_path / "requests.json")
+    rec = store.create_redeem_code(credits=15, created_by=999, code="vip15")
+    assert rec["code"] == "VIP15"
+
+    with pytest.raises(ValueError):
+        store.create_redeem_code(credits=0, created_by=999)
+    with pytest.raises(ValueError):
+        store.create_redeem_code(credits=5, created_by=999, code="VIP15")
+
+
+def test_reply_keyboards_include_redeem_buttons():
+    user_labels = [btn.text for row in _build_main_reply_keyboard(False).keyboard for btn in row]
+    admin_labels = [btn.text for row in _build_main_reply_keyboard(True).keyboard for btn in row]
+    assert "🎟 Redeem Code" in user_labels
+    assert "🎟 Create Redeem Code" in admin_labels
+
+
+def test_admin_button_and_user_button_flow(tmp_path):
+    async def run():
+        store = RequestStore(tmp_path / "requests.json")
+        admin_ctx = _make_context(store, admin_id=999)
+
+        # Admin taps "🎟 Create Redeem Code"
+        u_admin_btn = _make_update(999, text="🎟 Create Redeem Code", full_name="Admin")
+        await handle_other_text(u_admin_btn, admin_ctx)
+        assert admin_ctx.user_data.get("awaiting_redeem_credits") is True
+
+        # Admin enters manual credit amount "12"
+        u_admin_amt = _make_update(999, text="12", full_name="Admin")
+        await handle_other_text(u_admin_amt, admin_ctx)
+        assert not admin_ctx.user_data.get("awaiting_redeem_credits")
+        codes = store.list_redeem_codes(only_unclaimed=True)
+        assert len(codes) == 1
+        assert codes[0]["credits"] == 12
+        generated_code = codes[0]["code"]
+
+        # User taps "🎟 Redeem Code"
+        user_ctx = _make_context(store, admin_id=999)
+        u_user_btn = _make_update(101, text="🎟 Redeem Code")
+        await handle_other_text(u_user_btn, user_ctx)
+        assert user_ctx.user_data.get("awaiting_redeem_code") is True
+
+        # User sends generated code
+        u_user_code = _make_update(101, text=generated_code)
+        await handle_other_text(u_user_code, user_ctx)
+        assert not user_ctx.user_data.get("awaiting_redeem_code")
+        assert store.get_credits(101) == 12
+
+        # Direct /makecode and /redeem with args
+        admin_ctx_args = _make_context(store, admin_id=999, args=["25", "BONUS25"])
+        await makecode_command(_make_update(999), admin_ctx_args)
+
+        user_ctx_args = _make_context(store, admin_id=999, args=["BONUS25"])
+        await redeem_command(_make_update(202), user_ctx_args)
+        assert store.get_credits(202) == 25
+
+    asyncio.run(run())
