@@ -1745,6 +1745,11 @@ class _HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"ASTRA FUD BOT IS RUNNING")
 
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         return
 
