@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import html
 import logging
 import os
 import re
@@ -363,14 +364,16 @@ def _build_main_reply_keyboard(is_admin: bool) -> ReplyKeyboardMarkup:
     if is_admin:
         rows = [
             [KeyboardButton("👥 Users List"), KeyboardButton("🚪 Exit Chat")],
-            [KeyboardButton("💎 Plans & Pricing"), KeyboardButton("❓ Help")],
+            [KeyboardButton("🎟 Create Redeem Code"), KeyboardButton("💎 Plans & Pricing")],
             [KeyboardButton("💳 Credits"), KeyboardButton("🎁 Referral")],
+            [KeyboardButton("❓ Help")],
         ]
     else:
         rows = [
             [KeyboardButton("📁 Send APK"), KeyboardButton("💳 Credits")],
-            [KeyboardButton("🎁 Referral"), KeyboardButton("💎 Plans & Pricing")],
-            [KeyboardButton("❓ Help"), KeyboardButton("📞 Contact Owner")],
+            [KeyboardButton("🎟 Redeem Code"), KeyboardButton("🎁 Referral")],
+            [KeyboardButton("💎 Plans & Pricing"), KeyboardButton("❓ Help")],
+            [KeyboardButton("📞 Contact Owner")],
         ]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
@@ -791,22 +794,34 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     if is_admin_user(update.effective_chat.id, config, store):
         if text_cmd == "👥 Users List":
+            context.user_data.pop("awaiting_redeem_credits", None)
             await users_command(update, context)
             return
         if text_cmd == "🚪 Exit Chat":
+            context.user_data.pop("awaiting_redeem_credits", None)
             await exit_chat_command(update, context)
             return
+        if text_cmd == "🎟 Create Redeem Code":
+            await makecode_command(update, context)
+            return
         if text_cmd == "💎 Plans & Pricing":
+            context.user_data.pop("awaiting_redeem_credits", None)
             await plans_command(update, context)
             return
         if text_cmd == "❓ Help":
+            context.user_data.pop("awaiting_redeem_credits", None)
             await help_command(update, context)
             return
         if text_cmd == "💳 Credits":
+            context.user_data.pop("awaiting_redeem_credits", None)
             await credits_command(update, context)
             return
         if text_cmd == "🎁 Referral":
+            context.user_data.pop("awaiting_redeem_credits", None)
             await referral_command(update, context)
+            return
+        if context.user_data.get("awaiting_redeem_credits"):
+            await _process_makecode_input(message, context, store, text_cmd)
             return
         if message.reply_to_message:
             await handle_admin_reply(update, context)
@@ -835,25 +850,38 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     if text_cmd == "💳 Credits":
+        context.user_data.pop("awaiting_redeem_code", None)
         await credits_command(update, context)
         return
+    if text_cmd == "🎟 Redeem Code":
+        await redeem_command(update, context)
+        return
     if text_cmd == "🎁 Referral":
+        context.user_data.pop("awaiting_redeem_code", None)
         await referral_command(update, context)
         return
     if text_cmd == "💎 Plans & Pricing":
+        context.user_data.pop("awaiting_redeem_code", None)
         await plans_command(update, context)
         return
     if text_cmd == "❓ Help":
+        context.user_data.pop("awaiting_redeem_code", None)
         await help_command(update, context)
         return
     if text_cmd == "🆔 My ID":
+        context.user_data.pop("awaiting_redeem_code", None)
         await myid_command(update, context)
         return
     if text_cmd == "📞 Contact Owner":
+        context.user_data.pop("awaiting_redeem_code", None)
         await contact_command(update, context)
         return
     if text_cmd in {"📁 Send APK", "📁 Send File"}:
+        context.user_data.pop("awaiting_redeem_code", None)
         await apk_command(update, context)
+        return
+    if context.user_data.get("awaiting_redeem_code"):
+        await _process_redeem_attempt(message, context, store, text_cmd)
         return
 
     store.add_user_history(update.effective_chat.id, "user_chat", message.text or "")
@@ -985,6 +1013,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "├ 📁 /apk — Submit an APK/file (uses 1 credit, ~5-10 min)\n"
         "├ 💬 Direct Chat — Send any text to chat with Admins\n"
         "├ 💳 /credits — Check your credit balance & referrals\n"
+        "├ 🎟 /redeem <code> — Claim a redeem code for credits\n"
         "├ 🎁 /referral — Get your invite link (+1 credit/friend)\n"
         "├ 💎 /plans — View APK pricing plans\n"
         "├ 📞 /contact — Contact owner (@" + handle + ")\n"
@@ -1000,6 +1029,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "├ 📜 /history <id> — Separate APK & chat history per user\n"
             "├ 🗑 /removeuser <id> — Remove a user from the bot list\n"
             "├ 💰 /addcredit <id> <amt> — Add or remove user credits\n"
+            "├ 🎟 /makecode <credits> [code] — Create a redeem code\n"
+            "├ 🧾 /codes — List active/claimed redeem codes\n"
             "├ 👑 /promote <id> — Promote a user to Admin\n"
             "├ 🔻 /demote <id> — Remove a promoted Admin\n"
             "├ 🛡 /admins — List all Admins\n"
@@ -1282,6 +1313,201 @@ async def addcredit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             logger.warning("Could not notify user %s about credits: %s", target_id, exc)
 
 
+async def _process_redeem_attempt(
+    message: Message,
+    context: ContextTypes.DEFAULT_TYPE,
+    store: RequestStore,
+    raw_code: str,
+) -> None:
+    """Validate and apply a redeem code for the sending user."""
+    user = message.from_user
+    if not user:
+        return
+    cleaned = raw_code.strip()
+    if not cleaned:
+        await message.reply_text("❌ Please enter a valid redeem code, or send /cancel.")
+        return
+
+    success, status, added = store.redeem_code(cleaned, user.id)
+    if not success:
+        if status == "already_claimed":
+            context.user_data.pop("awaiting_redeem_code", None)
+            await message.reply_text("❌ This redeem code has already been claimed.")
+        else:
+            await message.reply_text(
+                "❌ Invalid redeem code. Please check and try again, or send /cancel."
+            )
+        return
+
+    context.user_data.pop("awaiting_redeem_code", None)
+    total_credits = store.get_credits(user.id)
+    normalized = re.sub(r"\s+", "", cleaned).upper()
+    await message.reply_text(
+        "✅ Redeem Code Claimed!\n"
+        f"🎟 Code: {normalized}\n"
+        f"🎁 Added: +{added} Credit(s)\n"
+        f"💳 Total Credits: {total_credits}"
+    )
+
+
+async def redeem_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Allow users to claim a redeem code via `/redeem <code>` or interactive prompt."""
+    message = update.message
+    if not message or not update.effective_user:
+        return
+    _record_sender(update, context)
+    if not await ensure_channel_joined(update, context):
+        return
+
+    store: RequestStore = context.bot_data["store"]
+    args = getattr(context, "args", None) or []
+    if args:
+        await _process_redeem_attempt(message, context, store, args[0])
+        return
+
+    context.user_data["awaiting_redeem_code"] = True
+    await message.reply_text(
+        "🎟 Send your Redeem Code now to claim credits.\n"
+        "Example: ASTRA-XXXXXX\n\n"
+        "(Send /cancel to cancel.)"
+    )
+
+
+async def _create_and_send_redeem_code(
+    message: Message,
+    store: RequestStore,
+    admin_id: int,
+    credits: int,
+    custom_code: str | None = None,
+) -> None:
+    """Create a redeem code and send it to the admin."""
+    if credits < 1:
+        await message.reply_text("❌ Credits must be at least 1.")
+        return
+    try:
+        record = store.create_redeem_code(credits=credits, created_by=admin_id, code=custom_code)
+    except ValueError as exc:
+        await message.reply_text(f"❌ {exc}")
+        return
+
+    code_escaped = html.escape(record["code"])
+    await message.reply_text(
+        "✅ <b>Redeem Code Created!</b>\n"
+        f"🎟 Code: <code>{code_escaped}</code>\n"
+        f"💰 Credits: {record['credits']}\n\n"
+        f"Share this code with the user. They can tap <b>🎟 Redeem Code</b> or send <code>/redeem {code_escaped}</code>.",
+        parse_mode="HTML",
+    )
+
+
+async def _process_makecode_input(
+    message: Message,
+    context: ContextTypes.DEFAULT_TYPE,
+    store: RequestStore,
+    raw_text: str,
+) -> None:
+    """Parse admin's manual credit input (and optional custom code) to create a redeem code."""
+    parts = raw_text.strip().split()
+    if not parts:
+        await message.reply_text("❌ Send a number of credits (e.g. `5` or `10 VIP10`), or /cancel.")
+        return
+    try:
+        credits = int(parts[0])
+    except ValueError:
+        await message.reply_text(
+            "❌ Invalid credit amount. Send a positive number (e.g. `5` or `10 VIP10`), or /cancel."
+        )
+        return
+    if credits < 1:
+        await message.reply_text("❌ Credits must be at least 1. Try again or send /cancel.")
+        return
+
+    custom_code = parts[1] if len(parts) > 1 else None
+    context.user_data.pop("awaiting_redeem_credits", None)
+    await _create_and_send_redeem_code(
+        message,
+        store,
+        admin_id=message.chat_id,
+        credits=credits,
+        custom_code=custom_code,
+    )
+
+
+async def makecode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command `/makecode <credits> [custom_code]` or interactive button flow."""
+    message = update.message
+    if not message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore = context.bot_data["store"]
+    if not is_admin_user(update.effective_chat.id, config, store):
+        return
+
+    args = getattr(context, "args", None) or []
+    if args:
+        try:
+            credits = int(args[0])
+        except ValueError:
+            await message.reply_text("Usage: /makecode <credits> [custom_code]")
+            return
+        custom_code = args[1] if len(args) > 1 else None
+        context.user_data.pop("awaiting_redeem_credits", None)
+        await _create_and_send_redeem_code(
+            message,
+            store,
+            admin_id=update.effective_chat.id,
+            credits=credits,
+            custom_code=custom_code,
+        )
+        return
+
+    context.user_data["awaiting_redeem_credits"] = True
+    await message.reply_text(
+        "🎟 Create Redeem Code\n\n"
+        "Send the number of credits for this code (e.g. 5 or 10).\n"
+        "Optional custom code: <credits> <CODE> (e.g. 10 VIP10)\n\n"
+        "Send /cancel to cancel."
+    )
+
+
+async def codes_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command `/codes` to view active and recently claimed redeem codes."""
+    message = update.message
+    if not message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore = context.bot_data["store"]
+    if not is_admin_user(update.effective_chat.id, config, store):
+        return
+
+    codes = store.list_redeem_codes()
+    if not codes:
+        await message.reply_text("No redeem codes created yet. Tap 🎟 Create Redeem Code or use /makecode.")
+        return
+
+    lines = ["🎟 <b>Redeem Codes</b> (latest 20):"]
+    for item in codes[:20]:
+        code_str = html.escape(item["code"])
+        credits = item["credits"]
+        if item.get("claimed_by") is not None:
+            lines.append(f"• <code>{code_str}</code> — {credits} cr (Claimed by {item['claimed_by']})")
+        else:
+            lines.append(f"• <code>{code_str}</code> — {credits} cr (Active)")
+    await message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Cancel any pending interactive prompt such as redeem code entry or creation."""
+    message = update.message
+    if not message:
+        return
+    had_pending = bool(
+        context.user_data.pop("awaiting_redeem_code", None)
+        or context.user_data.pop("awaiting_redeem_credits", None)
+    )
+    await message.reply_text("❌ Cancelled." if had_pending else "Nothing to cancel.")
+
+
 async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin command `/users` to list everyone who chatted with the bot."""
     message = update.message
@@ -1414,6 +1640,7 @@ def _get_user_commands() -> list[BotCommand]:
         BotCommand("apk", "Submit an APK/file for modification"),
         BotCommand("plans", "View APK pricing plans"),
         BotCommand("credits", "Check your credit balance"),
+        BotCommand("redeem", "Claim a redeem code for credits"),
         BotCommand("referral", "Get your referral link (+1 credit/invite)"),
         BotCommand("help", "Show all commands & guide"),
         BotCommand("contact", "Contact owner (@ASTRAFUDBOT)"),
@@ -1428,6 +1655,8 @@ def _get_admin_commands() -> list[BotCommand]:
         BotCommand("history", "Separate APK & chat history: /history <id>"),
         BotCommand("removeuser", "Remove user: /removeuser <id>"),
         BotCommand("addcredit", "Give credits: /addcredit <id> <amount>"),
+        BotCommand("makecode", "Create redeem code: /makecode <credits> [code]"),
+        BotCommand("codes", "List redeem codes"),
         BotCommand("promote", "Promote user to Admin: /promote <id>"),
         BotCommand("demote", "Remove promoted Admin: /demote <id>"),
         BotCommand("admins", "List all Admins"),
@@ -1478,9 +1707,13 @@ def build_application(config: BotConfig) -> Application:
     app.add_handler(CommandHandler(["help", "commands"], help_command))
     app.add_handler(CommandHandler(["plans", "pricing", "price"], plans_command))
     app.add_handler(CommandHandler(["credits", "credit", "balance"], credits_command))
+    app.add_handler(CommandHandler(["redeem", "claim"], redeem_command))
+    app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler(["referral", "refer", "invite"], referral_command))
     app.add_handler(CommandHandler(["contact", "owner", "support"], contact_command))
     app.add_handler(CommandHandler(["addcredit", "givecredit"], addcredit_command))
+    app.add_handler(CommandHandler(["makecode", "newcode", "createredeem", "redeemcode"], makecode_command))
+    app.add_handler(CommandHandler("codes", codes_command))
     app.add_handler(CommandHandler(["userinfo", "details"], userinfo_command))
     app.add_handler(CommandHandler(["history", "userhistory"], history_command))
     app.add_handler(CommandHandler(["removeuser", "deleteuser"], removeuser_command))
