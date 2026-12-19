@@ -5,10 +5,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import re
+import secrets
 from pathlib import Path
 from typing import TypedDict
 
 USER_ID_PATTERN = re.compile(r"User ID:\s*(\d+)")
+REDEEM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 class RequestRecord(TypedDict):
@@ -42,6 +44,17 @@ class HistoryEntry(TypedDict):
     storage_message_id: int | None
 
 
+class RedeemCodeRecord(TypedDict):
+    """Metadata stored for a single-use admin-created redeem code."""
+
+    code: str
+    credits: int
+    created_by: int
+    created_at: str
+    claimed_by: int | None
+    claimed_at: str | None
+
+
 class RequestStore:
     """JSON-backed store mapping admin message IDs to user request metadata."""
 
@@ -54,6 +67,7 @@ class RequestStore:
         self._user_history: dict[str, list[HistoryEntry]] = {}
         self._admins: set[int] = set()
         self._awaiting_apk: set[int] = set()
+        self._redeem_codes: dict[str, RedeemCodeRecord] = {}
         self._load()
 
     def _load(self) -> None:
@@ -80,6 +94,8 @@ class RequestStore:
                     self._user_history = raw["user_history"]
                 self._admins = {int(uid) for uid in raw.get("admins", [])}
                 self._awaiting_apk = {int(uid) for uid in raw.get("awaiting_apk", [])}
+                if isinstance(raw.get("redeem_codes"), dict):
+                    self._redeem_codes = raw["redeem_codes"]
             else:
                 self._data = raw
         except (json.JSONDecodeError, OSError, ValueError):
@@ -95,6 +111,7 @@ class RequestStore:
             "user_history": self._user_history,
             "admins": sorted(self._admins),
             "awaiting_apk": sorted(self._awaiting_apk),
+            "redeem_codes": self._redeem_codes,
         }
         self.path.write_text(
             json.dumps(payload, indent=2),
@@ -314,6 +331,72 @@ class RequestStore:
     def get_user_history(self, user_id: int) -> list[HistoryEntry]:
         """Return the separate chat and file history for a specific user."""
         return list(self._user_history.get(str(user_id), []))
+
+    def create_redeem_code(
+        self,
+        credits: int,
+        created_by: int,
+        code: str | None = None,
+    ) -> RedeemCodeRecord:
+        """Create and persist a single-use redeem code for `credits`."""
+        if credits < 1:
+            raise ValueError("Credits must be at least 1.")
+
+        if code is not None:
+            normalized = re.sub(r"\s+", "", code).upper()
+            if not normalized:
+                raise ValueError("Redeem code cannot be empty.")
+            if normalized in self._redeem_codes:
+                raise ValueError(f"Redeem code '{normalized}' already exists.")
+        else:
+            normalized = self._generate_unique_code()
+
+        record: RedeemCodeRecord = {
+            "code": normalized,
+            "credits": int(credits),
+            "created_by": int(created_by),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "claimed_by": None,
+            "claimed_at": None,
+        }
+        self._redeem_codes[normalized] = record
+        self._save()
+        return record
+
+    def _generate_unique_code(self) -> str:
+        """Generate a unique readable ASTRA-XXXXXX redeem code."""
+        for _ in range(50):
+            suffix = "".join(secrets.choice(REDEEM_ALPHABET) for _ in range(6))
+            candidate = f"ASTRA-{suffix}"
+            if candidate not in self._redeem_codes:
+                return candidate
+        raise RuntimeError("Failed to generate a unique redeem code.")
+
+    def redeem_code(self, code: str, user_id: int) -> tuple[bool, str, int]:
+        """Attempt to claim a redeem code for `user_id`.
+
+        Returns (success, status, credits_added) where status is one of:
+        'claimed', 'invalid', or 'already_claimed'.
+        """
+        normalized = re.sub(r"\s+", "", code or "").upper()
+        record = self._redeem_codes.get(normalized)
+        if not record:
+            return False, "invalid", 0
+        if record.get("claimed_by") is not None:
+            return False, "already_claimed", 0
+
+        credits_added = int(record.get("credits", 0))
+        record["claimed_by"] = int(user_id)
+        record["claimed_at"] = datetime.now(timezone.utc).isoformat()
+        self.add_credits(user_id, credits_added)
+        return True, "claimed", credits_added
+
+    def list_redeem_codes(self, only_unclaimed: bool = False) -> list[RedeemCodeRecord]:
+        """Return stored redeem codes, newest first."""
+        codes = list(self._redeem_codes.values())
+        if only_unclaimed:
+            codes = [c for c in codes if c.get("claimed_by") is None]
+        return sorted(codes, key=lambda c: c.get("created_at", ""), reverse=True)
 
 
 def extract_user_id_from_text(text: str | None) -> int | None:
