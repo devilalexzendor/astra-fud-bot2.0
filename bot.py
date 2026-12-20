@@ -183,6 +183,37 @@ def _build_join_keyboard(invite_link: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
+MAINTENANCE_TEXT = (
+    "<b>🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐌𝐀𝐈𝐍𝐓𝐄𝐍𝐀𝐍𝐂𝐄 ✦ 🌌</b>\n"
+    "━━━━━━━━━━━━━━━━━━━━\n"
+    "<b>🛠️ 𝐁𝐨𝐭 𝐢𝐬 𝐜𝐮𝐫𝐫𝐞𝐧𝐭𝐥𝐲 𝐎𝐅𝐅 𝐟𝐨𝐫 𝐦𝐚𝐢𝐧𝐭𝐞𝐧𝐚𝐧𝐜𝐞!</b>\n"
+    "<b>⏳ 𝐏𝐥𝐞𝐚𝐬𝐞 𝐭𝐫𝐲 𝐚𝐠𝐚𝐢𝐧 𝐢𝐧 𝐬𝐨𝐦𝐞 𝐭𝐢𝐦𝐞.</b>\n"
+    "<b>🙏 𝐓𝐡𝐚𝐧𝐤 𝐲𝐨𝐮 𝐟𝐨𝐫 𝐲𝐨𝐮𝐫 𝐩𝐚𝐭𝐢𝐞𝐧𝐜𝐞!</b>"
+)
+
+
+async def _check_bot_active(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Return True if bot is enabled or caller is admin; otherwise send maintenance notice."""
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore | None = context.bot_data.get("store")
+    if not store or store.is_bot_enabled():
+        return True
+    user = update.effective_user
+    if user and is_admin_user(user.id, config, store):
+        return True
+    query = getattr(update, "callback_query", None)
+    if query:
+        await query.answer(
+            "🛠️ Bot is under maintenance. Please try again later!",
+            show_alert=True,
+        )
+        return False
+    msg = getattr(update, "message", None)
+    if msg:
+        await msg.reply_text(MAINTENANCE_TEXT, parse_mode="HTML")
+    return False
+
+
 async def ensure_channel_joined(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     """Check membership/join-request and send the join prompt if not yet verified."""
     message = update.message
@@ -192,7 +223,11 @@ async def ensure_channel_joined(update: Update, context: ContextTypes.DEFAULT_TY
 
     config: BotConfig = context.bot_data["config"]
     store: RequestStore | None = context.bot_data.get("store")
-    if is_admin_user(user.id, config, store) or not config.required_channel:
+    if is_admin_user(user.id, config, store):
+        return True
+    if not await _check_bot_active(update, context):
+        return False
+    if not config.required_channel:
         return True
 
     verified_cache: dict[int, float] = context.bot_data.setdefault("verified_users", {})
@@ -232,6 +267,8 @@ async def verify_join_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     """Handle the 'I Joined / Verify' inline button."""
     query = update.callback_query
     if not query or not query.from_user:
+        return
+    if not await _check_bot_active(update, context):
         return
 
     config: BotConfig = context.bot_data["config"]
@@ -292,6 +329,68 @@ def _describe_file(message: Message) -> str:
     return "File"
 
 
+DEFAULT_DELIVERY_CAPTION = (
+    "🌌 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃\n"
+    "✅ 𝗙𝗨𝗗 𝗖𝗼𝗺𝗽𝗹𝗲𝘁𝗲!\n"
+    "📦 𝐅𝐢𝐧𝐚𝐥 𝐀𝐏𝐊 𝐀𝐭𝐭𝐚𝐜𝐡𝐞𝐝.\n"
+    "🙏 𝐓𝐡𝐚𝐧𝐤𝐬 𝐟𝐨𝐫 𝐜𝐡𝐨𝐨𝐬𝐢𝐧𝐠 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃!"
+)
+
+FONT_STYLES: dict[str, tuple[str, int, int, int]] = {
+    "bold_serif": ("𝐁𝐨𝐥𝐝 𝐒𝐞𝐫𝐢𝐟 (𝐀𝐒𝐓𝐑𝐀)", 0x1D400, 0x1D41A, 0x1D7CE),
+    "bold_sans": ("𝗕𝗼𝗹𝗱 𝗦𝗮𝗻𝘀 (𝗔𝗦𝗧𝗥𝗔)", 0x1D5D4, 0x1D5EE, 0x1D7EC),
+    "italic_bold": ("𝑩𝒐𝒍𝒅 𝑰𝒕𝒂𝒍𝒊𝒄 (𝑨𝑺𝑻𝑹𝑨)", 0x1D468, 0x1D482, 0x1D7CE),
+    "monospace": ("𝙼𝚘𝚗𝚘𝚜𝚙𝚊𝚌𝚎 (𝙰𝚂𝚃𝚁𝙰)", 0x1D670, 0x1D68A, 0x1D7F6),
+    "clean_bold": ("Clean Bold (HTML)", 0, 0, 0),
+}
+
+_PRESERVE_TOKEN_RE = re.compile(r"(https?://\S+|/\w+(?:@\w+)?|@\w+)")
+
+
+def _apply_stylish_font(text: str, style: str = "bold_serif") -> str:
+    """Convert ASCII letters/digits to a Unicode stylish bold font, preserving commands, @mentions, and URLs."""
+    if not text:
+        return text
+    spec = FONT_STYLES.get(style)
+    if not spec or spec[1] == 0:
+        return text
+    _, upper_base, lower_base, digit_base = spec
+
+    def _convert_segment(seg: str) -> str:
+        out = []
+        for ch in seg:
+            o = ord(ch)
+            if 65 <= o <= 90:
+                out.append(chr(upper_base + (o - 65)))
+            elif 97 <= o <= 122:
+                out.append(chr(lower_base + (o - 97)))
+            elif 48 <= o <= 57:
+                out.append(chr(digit_base + (o - 48)))
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    parts = _PRESERVE_TOKEN_RE.split(text)
+    return "".join(
+        part if i % 2 == 1 else _convert_segment(part)
+        for i, part in enumerate(parts)
+    )
+
+
+def _get_delivery_caption(store: RequestStore | None) -> str:
+    """Return the APK delivery caption formatted in the active stylish font."""
+    style = store.get_font_style() if store else "bold_serif"
+    if style == "bold_serif":
+        return DEFAULT_DELIVERY_CAPTION
+    return _apply_stylish_font(
+        "🌌 ASTRA FUD\n"
+        "✅ FUD Complete!\n"
+        "📦 Final APK Attached.\n"
+        "🙏 Thanks for choosing ASTRA FUD!",
+        style,
+    )
+
+
 async def _deliver_to_user(
     message: Message,
     context: ContextTypes.DEFAULT_TYPE,
@@ -303,11 +402,13 @@ async def _deliver_to_user(
 ) -> None:
     """Send text or a copied media/file message to the target user."""
     store: RequestStore | None = context.bot_data.get("store")
+    style = store.get_font_style() if store else "bold_serif"
     try:
         if text_override is not None:
+            styled_text = _apply_stylish_font(text_override, style)
             await context.bot.send_message(
                 chat_id=user_chat_id,
-                text=text_override,
+                text=styled_text,
                 reply_to_message_id=reply_to_user_msg_id,
             )
             if store:
@@ -321,7 +422,7 @@ async def _deliver_to_user(
 
             await message.copy(
                 chat_id=user_chat_id,
-                caption=caption_override or "Your modified file is ready!",
+                caption=caption_override or _get_delivery_caption(store),
                 reply_to_message_id=reply_to_user_msg_id,
             )
             if store:
@@ -386,14 +487,15 @@ def _build_main_reply_keyboard(is_admin: bool) -> ReplyKeyboardMarkup:
             [KeyboardButton("🎟 Create Redeem Code"), KeyboardButton("💎 Plans & Pricing")],
             [KeyboardButton("💳 Credits"), KeyboardButton("🎁 Referral")],
             [KeyboardButton("📢 Broadcast All"), KeyboardButton("🤖 AI Auto-Reply")],
+            [KeyboardButton("🎨 Font Style"), KeyboardButton("🔌 Bot ON/OFF")],
             [KeyboardButton("❓ Help")],
         ]
     else:
         rows = [
-            [KeyboardButton("📁 Send APK"), KeyboardButton("💳 Credits")],
-            [KeyboardButton("🎟 Redeem Code"), KeyboardButton("🎁 Referral")],
-            [KeyboardButton("💎 Plans & Pricing"), KeyboardButton("❓ Help")],
-            [KeyboardButton("📞 Contact Owner")],
+            [KeyboardButton("📁 Send APK"), KeyboardButton("📦 My Files")],
+            [KeyboardButton("💳 Credits"), KeyboardButton("🎟 Redeem Code")],
+            [KeyboardButton("🎁 Referral"), KeyboardButton("💎 Plans & Pricing")],
+            [KeyboardButton("❓ Help"), KeyboardButton("📞 Contact Owner")],
         ]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
@@ -633,7 +735,7 @@ async def handle_user_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 message,
                 context,
                 target_id,
-                caption_override=remainder or "Your modified file is ready!",
+                caption_override=remainder or _get_delivery_caption(store),
             )
             return
         active_id = store.get_active_chat(update.effective_chat.id)
@@ -642,7 +744,7 @@ async def handle_user_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 message,
                 context,
                 active_id,
-                caption_override=message.caption or "Your modified file is ready!",
+                caption_override=_get_delivery_caption(store),
             )
             return
         await message.reply_text(
@@ -682,12 +784,13 @@ async def handle_user_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
 
     user_label = _format_user_label(message)
+    safe_label = html.escape(user_label)
     username = message.from_user.username if message.from_user and message.from_user.username else ""
     admin_caption = (
-        f"New file received\n"
-        f"From: {user_label}\n"
-        f"User ID: {update.effective_chat.id}\n\n"
-        f"Reply to this message with the modified file to send it back."
+        f"<b>📥 New file received</b>\n"
+        f"<b>👤 From: {safe_label}</b>\n"
+        f"<b>🆔 User ID: <code>{update.effective_chat.id}</code></b>\n\n"
+        f"<b>↩️ Reply to this message with the modified file to send it back.</b>"
     )
     for admin_id in get_all_admins(config, store):
         admin_active = store.get_active_chat(admin_id)
@@ -697,6 +800,7 @@ async def handle_user_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             forwarded = await message.copy(
                 chat_id=admin_id,
                 caption=admin_caption,
+                parse_mode="HTML",
             )
             store.save_mapping(
                 admin_message_id=forwarded.message_id,
@@ -778,7 +882,7 @@ async def handle_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
             message,
             context,
             user_chat_id,
-            caption_override=message.caption or "Your modified file is ready!",
+            caption_override=_get_delivery_caption(store),
             reply_to_user_msg_id=reply_to_user_msg_id,
         )
 
@@ -970,6 +1074,141 @@ async def ai_toggle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
 
+def _bot_status_keyboard(enabled: bool) -> InlineKeyboardMarkup:
+    label = "🔴 Turn Bot OFF (Maintenance)" if enabled else "🟢 Turn Bot ON"
+    action = "bot_toggle:off" if enabled else "bot_toggle:on"
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=action)]])
+
+
+async def bot_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command `/bot [on|off]` to toggle maintenance mode for users."""
+    message = update.message
+    if not message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore = context.bot_data["store"]
+    if not is_admin_user(update.effective_chat.id, config, store):
+        await ensure_channel_joined(update, context)
+        return
+
+    args = getattr(context, "args", None) or []
+    arg = args[0].strip().lower() if args else ""
+
+    if arg in {"on", "enable", "start"}:
+        store.set_bot_enabled(True)
+        await message.reply_text(
+            "<b>🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐁𝐎𝐓 𝐒𝐓𝐀𝐓𝐔𝐒 ✦ 🌌</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "<b>🟢 𝐁𝐨𝐭 𝐢𝐬 𝐧𝐨𝐰 𝐎𝐍!</b>\n"
+            "<b>✨ Users ab normally bot use kar sakte hain.</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    if arg in {"off", "disable", "stop", "maintenance"}:
+        store.set_bot_enabled(False)
+        await message.reply_text(
+            "<b>🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐌𝐀𝐈𝐍𝐓𝐄𝐍𝐀𝐍𝐂𝐄 ✦ 🌌</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "<b>🔴 𝐁𝐨𝐭 𝐢𝐬 𝐧𝐨𝐰 𝐎𝐅𝐅 (𝐌𝐚𝐢𝐧𝐭𝐞𝐧𝐚𝐧𝐜𝐞 𝐌𝐨𝐝𝐞)!</b>\n"
+            "<b>🛠️ Users ko maintenance notice dikhega; aap admin commands use kar sakte ho.</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    enabled = store.is_bot_enabled()
+    await message.reply_text(
+        "<b>🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐁𝐎𝐓 𝐒𝐓𝐀𝐓𝐔𝐒 ✦ 🌌</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>🔌 𝐒𝐭𝐚𝐭𝐮𝐬: {'𝐎𝐍 🟢' if enabled else '𝐎𝐅𝐅 (𝐌𝐚𝐢𝐧𝐭𝐞𝐧𝐚𝐧𝐜𝐞) 🔴'}</b>\n"
+        "<b>💡 Neeche button se Bot ON/OFF kar sakte ho:</b>",
+        parse_mode="HTML",
+        reply_markup=_bot_status_keyboard(enabled),
+    )
+
+
+async def bot_toggle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle inline button clicks to toggle Bot ON/OFF maintenance mode."""
+    query = update.callback_query
+    if not query or not query.from_user or not query.data:
+        return
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore = context.bot_data["store"]
+    if not is_admin_user(query.from_user.id, config, store):
+        await query.answer("Admin only.", show_alert=True)
+        return
+
+    turn_on = query.data == "bot_toggle:on"
+    store.set_bot_enabled(turn_on)
+    await query.answer(f"Bot {'ON 🟢' if turn_on else 'OFF (Maintenance) 🔴'}")
+    await query.edit_message_text(
+        "<b>🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐁𝐎𝐓 𝐒𝐓𝐀𝐓𝐔𝐒 ✦ 🌌</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>🔌 𝐁𝐨𝐭 𝐢𝐬 𝐧𝐨𝐰 {'𝐎𝐍 🟢' if turn_on else '𝐎𝐅𝐅 (𝐌𝐚𝐢𝐧𝐭𝐞𝐧𝐚𝐧𝐜𝐞) 🔴'}</b>",
+        parse_mode="HTML",
+        reply_markup=_bot_status_keyboard(turn_on),
+    )
+
+
+def _build_font_keyboard(current_style: str) -> InlineKeyboardMarkup:
+    buttons = []
+    for key, (label, *_rest) in FONT_STYLES.items():
+        prefix = "✅ " if key == current_style else ""
+        buttons.append([InlineKeyboardButton(f"{prefix}{label}", callback_data=f"font_select:{key}")])
+    return InlineKeyboardMarkup(buttons)
+
+
+async def font_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command `/font` to choose the stylish bold font used across messages."""
+    message = update.message
+    if not message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore = context.bot_data["store"]
+    if not is_admin_user(update.effective_chat.id, config, store):
+        await ensure_channel_joined(update, context)
+        return
+
+    current = store.get_font_style()
+    current_label = FONT_STYLES.get(current, ("Bold Serif",))[0]
+    await message.reply_text(
+        "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐅𝐎𝐍𝐓 𝐒𝐓𝐘𝐋𝐄 ✦ 🌌\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎨 Current Font: {current_label}\n"
+        "✨ Neeche se koi bhi stylish bold font select karo:",
+        reply_markup=_build_font_keyboard(current),
+    )
+
+
+async def font_select_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle inline button clicks to switch the bot's active stylish font."""
+    query = update.callback_query
+    if not query or not query.from_user or not query.data:
+        return
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore = context.bot_data["store"]
+    if not is_admin_user(query.from_user.id, config, store):
+        await query.answer("Admin only.", show_alert=True)
+        return
+
+    style = query.data.split(":", 1)[1]
+    if style not in FONT_STYLES:
+        await query.answer("Unknown font.", show_alert=True)
+        return
+
+    store.set_font_style(style)
+    label = FONT_STYLES[style][0]
+    sample = _apply_stylish_font("ASTRA FUD - Your message will look like this!", style)
+    await query.answer(f"Font changed to {label}")
+    await query.edit_message_text(
+        "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐅𝐎𝐍𝐓 𝐒𝐓𝐘𝐋𝐄 ✦ 🌌\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"✅ Active Font: {label}\n"
+        f"👀 Preview: {sample}",
+        reply_markup=_build_font_keyboard(style),
+    )
+
+
 async def _broadcast_to_all_users(
     reply_target: Message,
     context: ContextTypes.DEFAULT_TYPE,
@@ -995,10 +1234,12 @@ async def _broadcast_to_all_users(
 
     sent_count = 0
     failed_count = 0
+    style = store.get_font_style()
     for uid in recipients:
         try:
             if text_override is not None:
-                await context.bot.send_message(chat_id=uid, text=text_override)
+                styled_text = _apply_stylish_font(text_override, style)
+                await context.bot.send_message(chat_id=uid, text=styled_text)
                 store.add_user_history(uid, "admin_chat", text_override)
             elif source_message is not None:
                 await source_message.copy(chat_id=uid)
@@ -1130,6 +1371,16 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             context.user_data.pop("awaiting_broadcast", None)
             await ai_command(update, context)
             return
+        if text_cmd == "🎨 Font Style":
+            context.user_data.pop("awaiting_redeem_credits", None)
+            context.user_data.pop("awaiting_broadcast", None)
+            await font_command(update, context)
+            return
+        if text_cmd == "🔌 Bot ON/OFF":
+            context.user_data.pop("awaiting_redeem_credits", None)
+            context.user_data.pop("awaiting_broadcast", None)
+            await bot_command(update, context)
+            return
         if text_cmd == "💎 Plans & Pricing":
             context.user_data.pop("awaiting_redeem_credits", None)
             context.user_data.pop("awaiting_broadcast", None)
@@ -1163,6 +1414,31 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         if target_id and body:
             await _deliver_to_user(message, context, target_id, text_override=body)
             return
+        if target_id and not body:
+            store.set_active_chat(target_id, update.effective_chat.id)
+            user_rec = store.get_user(target_id)
+            label = (
+                f"{user_rec['full_name']} (ID: {target_id})"
+                if user_rec
+                else f"User {target_id}"
+            )
+            await message.reply_text(
+                f"1-on-1 Chat started with {label}.\n"
+                f"Everything you send (text or files) goes directly to this user until you tap Exit or send /exit.",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("📊 User Details", callback_data=f"chat_details:{target_id}"),
+                            InlineKeyboardButton("📜 Chat & APKs", callback_data=f"chat_history:{target_id}"),
+                        ],
+                        [
+                            InlineKeyboardButton("🗑 Remove User", callback_data=f"chat_remove:{target_id}"),
+                            InlineKeyboardButton("Exit Chat", callback_data="chat_exit"),
+                        ],
+                    ]
+                ),
+            )
+            return
         active_id = store.get_active_chat(update.effective_chat.id)
         if active_id:
             await _deliver_to_user(
@@ -1173,8 +1449,10 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             )
             return
         await message.reply_text(
-            "No active 1-on-1 chat. Use /users to select a user, "
-            "send `<user_id> <message>`, or reply to a forwarded message."
+            "<b>⚠️ No active 1-on-1 chat.</b>\n"
+            "<b>💡 Use /users to select a user, send just a User ID (e.g. <code>1188631841</code>), "
+            "or reply to a forwarded message.</b>",
+            parse_mode="HTML",
         )
         return
 
@@ -1213,6 +1491,10 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         context.user_data.pop("awaiting_redeem_code", None)
         await apk_command(update, context)
         return
+    if text_cmd == "📦 My Files":
+        context.user_data.pop("awaiting_redeem_code", None)
+        await myfiles_command(update, context)
+        return
     if context.user_data.get("awaiting_redeem_code"):
         await _process_redeem_attempt(message, context, store, text_cmd)
         return
@@ -1221,6 +1503,8 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     user_label = _format_user_label(message)
     username = message.from_user.username if message.from_user and message.from_user.username else ""
+    style = store.get_font_style()
+    styled_user_msg = _apply_stylish_font(message.text or "", style)
     for admin_id in get_all_admins(config, store):
         admin_active = store.get_active_chat(admin_id)
         if admin_active is not None and admin_active != update.effective_chat.id:
@@ -1229,7 +1513,8 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             prefix = "" if admin_active == update.effective_chat.id else f"💬 Chat from {user_label} (ID: {update.effective_chat.id}):\n"
             sent = await context.bot.send_message(
                 chat_id=admin_id,
-                text=f"{prefix}{message.text}",
+                text=f"<b>{html.escape(prefix + styled_user_msg)}</b>",
+                parse_mode="HTML",
             )
             if sent and hasattr(sent, "message_id") and isinstance(sent.message_id, int):
                 store.save_mapping(
@@ -1249,12 +1534,14 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             store,
         )
         if ai_reply:
+            clean_ai = ai_reply.replace("**", "").replace("`", "").strip()
+            styled_ai = _apply_stylish_font(clean_ai, style)
             try:
                 await message.reply_text(
-                    f"<b>{html.escape(ai_reply)}</b>",
+                    f"<b>{html.escape(styled_ai)}</b>",
                     parse_mode="HTML",
                 )
-                store.add_user_history(update.effective_chat.id, "admin_chat", f"[AI] {ai_reply}")
+                store.add_user_history(update.effective_chat.id, "admin_chat", f"[AI] {clean_ai}")
                 for admin_id in get_all_admins(config, store):
                     admin_active = store.get_active_chat(admin_id)
                     if admin_active is not None and admin_active != update.effective_chat.id:
@@ -1262,7 +1549,11 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     try:
                         await context.bot.send_message(
                             chat_id=admin_id,
-                            text=f"🤖 AI replied to {user_label} (ID: {update.effective_chat.id}):\n{ai_reply}",
+                            text=(
+                                f"<b>🤖 AI replied to {html.escape(user_label)} (ID: {update.effective_chat.id}):</b>\n"
+                                f"<b>{html.escape(styled_ai)}</b>"
+                            ),
+                            parse_mode="HTML",
                         )
                     except TelegramError:
                         pass
@@ -1372,6 +1663,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "👤 𝐔𝐒𝐄𝐑 𝐂𝐎𝐌𝐌𝐀𝐍𝐃𝐒\n"
         "├ 🚀 /start — Welcome message + 1 Free Credit\n"
         "├ 📁 /apk — Submit an APK/file (uses 1 credit, ~5-10 min)\n"
+        "├ 📦 /myfiles — Check your submitted APKs & FUD status\n"
         "├ 💬 Direct Chat — Send any text to chat with Admins\n"
         "├ 💳 /credits — Check your credit balance & referrals\n"
         "├ 🎟 /redeem <code> — Claim a redeem code for credits\n"
@@ -1398,6 +1690,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "├ ✉️ /send <id> <msg> — Direct message a user\n"
             "├ 📢 /all <msg> — Broadcast message/file to all users\n"
             "├ 🤖 /ai [on|off] — Toggle AI auto-reply when away\n"
+            "├ 🎨 /font — Change stylish bold font\n"
+            "├ 🔌 /bot [on|off] — Turn bot ON/OFF (Maintenance)\n"
+            "├ 🧹 /clearchat [id] — Clear chat history (keeps APKs & DB)\n"
             "└ 🚪 /exit — Exit active 1-on-1 chat\n"
         )
     text += "━━━━━━━━━━━━━━━━━━━━\n✨ Send a message to chat or use /apk to submit a file!"
@@ -1472,7 +1767,7 @@ async def userinfo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 def format_user_history(store: RequestStore, target_id: int) -> str:
-    """Format a user's separate APK/file and chat history."""
+    """Format a user's separate APK/file delivery status and chat history."""
     user = store.get_user(target_id)
     label = (
         f"{user.get('full_name', 'User')} (ID: {target_id})"
@@ -1480,24 +1775,133 @@ def format_user_history(store: RequestStore, target_id: int) -> str:
         else f"User {target_id}"
     )
     entries = store.get_user_history(target_id)
-    if not entries:
+    apk_statuses = store.get_user_apk_statuses(target_id)
+    if not entries and not apk_statuses:
         return f"📜 History for {label}:\nNo chat or APK/file history recorded yet."
 
-    icons = {
-        "user_file": "📥 User APK/File",
-        "user_chat": "👤 User Chat",
-        "admin_file": "📤 Admin Modified File",
-        "admin_chat": "👑 Admin Chat",
-    }
     lines = [f"📜 𝐂𝐇𝐀𝐓 & 𝐀𝐏𝐊 𝐇𝐈𝐒𝐓𝐎𝐑𝐘 — {label}", "━━━━━━━━━━━━━━━━━━━━"]
-    for item in entries[-20:]:
-        tag = icons.get(item.get("direction", ""), "•")
-        ts = item.get("timestamp", "")
-        content = item.get("content", "")
-        sid = item.get("storage_message_id")
-        extra = f" [Storage Msg #{sid}]" if sid else ""
-        lines.append(f"[{ts}] {tag}: {content}{extra}")
+    if apk_statuses:
+        delivered_n = sum(1 for a in apk_statuses if a["delivered"])
+        pending_n = len(apk_statuses) - delivered_n
+        lines.append(
+            f"📦 𝐀𝐏𝐊 𝐒𝐭𝐚𝐭𝐮𝐬: Total {len(apk_statuses)} | ✅ Delivered {delivered_n} | ⏳ Pending {pending_n}"
+        )
+        for idx, apk in enumerate(apk_statuses[-10:], start=1):
+            status_tag = (
+                f"✅ FUD Delivered ({apk['delivered_at']})"
+                if apk["delivered"]
+                else "⏳ Pending (Not Delivered Yet)"
+            )
+            lines.append(f"  {idx}. [{apk['timestamp']}] {apk['content']} → {status_tag}")
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+
+    chat_entries = [e for e in entries if e.get("direction") in {"user_chat", "admin_chat"}]
+    if chat_entries:
+        lines.append("💬 𝐑𝐞𝐜𝐞𝐧𝐭 𝐂𝐡𝐚𝐭𝐬:")
+        for item in chat_entries[-15:]:
+            tag = "👤 User" if item.get("direction") == "user_chat" else "👑 Admin"
+            lines.append(f"[{item.get('timestamp', '')}] {tag}: {item.get('content', '')}")
+    elif not apk_statuses:
+        lines.append("No chats recorded.")
     return "\n".join(lines)
+
+
+async def myfiles_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """User command `/myfiles` to view submitted APKs/files and their FUD delivery status."""
+    message = update.message
+    if not message or not update.effective_chat:
+        return
+    _record_sender(update, context)
+    if not await ensure_channel_joined(update, context):
+        return
+
+    store: RequestStore = context.bot_data["store"]
+    style = store.get_font_style()
+    apks = store.get_user_apk_statuses(update.effective_chat.id)
+    if not apks:
+        await message.reply_text(
+            f"<b>{html.escape(_apply_stylish_font('📦 You have not submitted any APK/file yet. Send /apk to submit one!', style))}</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    delivered_n = sum(1 for a in apks if a["delivered"])
+    pending_n = len(apks) - delivered_n
+    lines = [
+        "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐘𝐎𝐔𝐑 𝐅𝐈𝐋𝐄𝐒 ✦ 🌌",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"📦 Total: {len(apks)} | ✅ Delivered: {delivered_n} | ⏳ Pending: {pending_n}",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for idx, apk in enumerate(apks[-15:], start=1):
+        status = "✅ 𝐅𝐔𝐃 𝐂𝐨𝐦𝐩𝐥𝐞𝐭𝐞 & 𝐃𝐞𝐥𝐢𝐯𝐞𝐫𝐞𝐝" if apk["delivered"] else "⏳ 𝐏𝐞𝐧𝐝𝐢𝐧𝐠 / 𝐈𝐧 𝐏𝐫𝐨𝐜𝐞𝐬𝐬"
+        lines.append(f"{idx}. <b>{html.escape(str(apk['content']))}</b>\n   🕒 {apk['timestamp']} — {status}")
+    await message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def clearchat_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command `/clearchat [user_id]` to clear chat history while preserving DB and APK records."""
+    message = update.message
+    if not message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore = context.bot_data["store"]
+    if not is_admin_user(update.effective_chat.id, config, store):
+        await ensure_channel_joined(update, context)
+        return
+
+    args = getattr(context, "args", None) or []
+    if args and args[0].lstrip("-").isdigit():
+        target_id = int(args[0])
+        removed = store.clear_chat_history(target_id, keep_files=True)
+        await message.reply_text(
+            f"<b>🧹 Cleared {removed} chat message(s) for user <code>{target_id}</code>.\n"
+            f"💾 User DB, credits & APK records are safely kept!</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    await message.reply_text(
+        "<b>🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐂𝐋𝐄𝐀𝐍 𝐂𝐇𝐀𝐓 ✦ 🌌</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "<b>🧹 Clear all users' chat history?</b>\n"
+        "<b>💾 User database, credits, referrals & APK delivery records will stay safe.</b>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🧹 Yes, Clean All Chats", callback_data="clearchat:all"),
+                    InlineKeyboardButton("❌ Cancel", callback_data="clearchat:cancel"),
+                ]
+            ]
+        ),
+    )
+
+
+async def clearchat_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle confirmation buttons for clearing chat history."""
+    query = update.callback_query
+    if not query or not query.from_user or not query.data:
+        return
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore = context.bot_data["store"]
+    if not is_admin_user(query.from_user.id, config, store):
+        await query.answer("Admin only.", show_alert=True)
+        return
+
+    if query.data == "clearchat:cancel":
+        await query.answer("Cancelled.")
+        await query.edit_message_text("<b>❌ Chat cleanup cancelled.</b>", parse_mode="HTML")
+        return
+
+    if query.data == "clearchat:all":
+        removed = store.clear_chat_history(None, keep_files=True)
+        await query.answer(f"Cleared {removed} chat entries.")
+        await query.edit_message_text(
+            f"<b>🧹 Cleaned {removed} chat message(s) across all users!\n"
+            f"💾 Database, credits & APK records are safely preserved.</b>",
+            parse_mode="HTML",
+        )
 
 
 async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1966,6 +2370,7 @@ async def chat_session_callback(update: Update, context: ContextTypes.DEFAULT_TY
                         InlineKeyboardButton("📜 Chat & APKs", callback_data=f"chat_history:{target_id}"),
                     ],
                     [
+                        InlineKeyboardButton("🧹 Clear Chat", callback_data=f"chat_clearchat:{target_id}"),
                         InlineKeyboardButton("🗑 Remove User", callback_data=f"chat_remove:{target_id}"),
                         InlineKeyboardButton("Exit Chat", callback_data="chat_exit"),
                     ],
@@ -1986,6 +2391,16 @@ async def chat_session_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await query.message.reply_text(format_user_history(store, target_id))
         return
 
+    if query.data.startswith("chat_clearchat:"):
+        target_id = int(query.data.split(":", 1)[1])
+        removed = store.clear_chat_history(target_id, keep_files=True)
+        await query.answer(f"Cleared {removed} chat(s).")
+        await query.message.reply_text(
+            f"<b>🧹 Cleared {removed} chat message(s) for user <code>{target_id}</code> (APK & DB preserved).</b>",
+            parse_mode="HTML",
+        )
+        return
+
     if query.data.startswith("chat_remove:"):
         target_id = int(query.data.split(":", 1)[1])
         removed = store.remove_user(target_id)
@@ -2000,34 +2415,38 @@ async def chat_session_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
 def _get_user_commands() -> list[BotCommand]:
     return [
-        BotCommand("start", "Start bot & claim 1 free credit"),
-        BotCommand("apk", "Submit an APK/file for modification"),
-        BotCommand("plans", "View APK pricing plans"),
-        BotCommand("credits", "Check your credit balance"),
-        BotCommand("redeem", "Claim a redeem code for credits"),
-        BotCommand("referral", "Get your referral link (+1 credit/invite)"),
-        BotCommand("help", "Show all commands & guide"),
-        BotCommand("contact", "Contact owner (@ASTRAFUDBOT)"),
-        BotCommand("myid", "Show your Telegram User ID"),
+        BotCommand("start", _apply_stylish_font("🚀 Start bot & claim 1 free credit", "bold_serif")),
+        BotCommand("apk", _apply_stylish_font("📁 Submit an APK/file for FUD", "bold_serif")),
+        BotCommand("myfiles", _apply_stylish_font("📦 Check your submitted APKs & status", "bold_serif")),
+        BotCommand("plans", _apply_stylish_font("💎 View APK pricing plans", "bold_serif")),
+        BotCommand("credits", _apply_stylish_font("💳 Check your credit balance", "bold_serif")),
+        BotCommand("redeem", _apply_stylish_font("🎟 Claim a redeem code for credits", "bold_serif")),
+        BotCommand("referral", _apply_stylish_font("🎁 Get referral link (+1 credit/invite)", "bold_serif")),
+        BotCommand("help", _apply_stylish_font("❓ Show all commands & guide", "bold_serif")),
+        BotCommand("contact", _apply_stylish_font("📞 Contact owner (@ASTRAFUDBOT)", "bold_serif")),
+        BotCommand("myid", _apply_stylish_font("🆔 Show your Telegram User ID", "bold_serif")),
     ]
 
 
 def _get_admin_commands() -> list[BotCommand]:
     return _get_user_commands() + [
-        BotCommand("users", "List all users & start 1-on-1 chat"),
-        BotCommand("userinfo", "Full user credits & referrals: /userinfo <id>"),
-        BotCommand("history", "Separate APK & chat history: /history <id>"),
-        BotCommand("removeuser", "Remove user: /removeuser <id>"),
-        BotCommand("addcredit", "Give credits: /addcredit <id> <amount>"),
-        BotCommand("makecode", "Create redeem code: /makecode <credits> [code]"),
-        BotCommand("codes", "List redeem codes"),
-        BotCommand("promote", "Promote user to Admin: /promote <id>"),
-        BotCommand("demote", "Remove promoted Admin: /demote <id>"),
-        BotCommand("admins", "List all Admins"),
-        BotCommand("send", "Direct message: /send <id> <text>"),
-        BotCommand("all", "Broadcast to all users: /all <text>"),
-        BotCommand("ai", "Toggle AI auto-reply: /ai [on|off]"),
-        BotCommand("exit", "Exit current 1-on-1 chat"),
+        BotCommand("users", _apply_stylish_font("👥 List users & start 1-on-1 chat", "bold_serif")),
+        BotCommand("userinfo", _apply_stylish_font("📊 User credits & referrals: /userinfo <id>", "bold_serif")),
+        BotCommand("history", _apply_stylish_font("📜 APK status & chat history: /history <id>", "bold_serif")),
+        BotCommand("clearchat", _apply_stylish_font("🧹 Clean chat history (keeps APKs & DB)", "bold_serif")),
+        BotCommand("removeuser", _apply_stylish_font("🗑 Remove user: /removeuser <id>", "bold_serif")),
+        BotCommand("addcredit", _apply_stylish_font("💰 Give credits: /addcredit <id> <amt>", "bold_serif")),
+        BotCommand("makecode", _apply_stylish_font("🎟 Create redeem code: /makecode <cr>", "bold_serif")),
+        BotCommand("codes", _apply_stylish_font("🧾 List redeem codes", "bold_serif")),
+        BotCommand("promote", _apply_stylish_font("👑 Promote user to Admin: /promote <id>", "bold_serif")),
+        BotCommand("demote", _apply_stylish_font("🔻 Remove Admin: /demote <id>", "bold_serif")),
+        BotCommand("admins", _apply_stylish_font("🛡 List all Admins", "bold_serif")),
+        BotCommand("send", _apply_stylish_font("✉️ Direct message: /send <id> <text>", "bold_serif")),
+        BotCommand("all", _apply_stylish_font("📢 Broadcast to all users: /all <text>", "bold_serif")),
+        BotCommand("ai", _apply_stylish_font("🤖 Toggle AI auto-reply: /ai [on|off]", "bold_serif")),
+        BotCommand("font", _apply_stylish_font("🎨 Change stylish bold font", "bold_serif")),
+        BotCommand("bot", _apply_stylish_font("🔌 Turn bot ON/OFF (Maintenance)", "bold_serif")),
+        BotCommand("exit", _apply_stylish_font("🚪 Exit current 1-on-1 chat", "bold_serif")),
     ]
 
 
@@ -2069,6 +2488,7 @@ def build_application(config: BotConfig) -> Application:
 
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("apk", apk_command))
+    app.add_handler(CommandHandler(["myfiles", "files"], myfiles_command))
     app.add_handler(CommandHandler("myid", myid_command))
     app.add_handler(CommandHandler(["help", "commands"], help_command))
     app.add_handler(CommandHandler(["plans", "pricing", "price"], plans_command))
@@ -2091,13 +2511,19 @@ def build_application(config: BotConfig) -> Application:
     app.add_handler(CommandHandler(["send", "reply"], send_to_user_command))
     app.add_handler(CommandHandler(["all", "broadcast"], all_command))
     app.add_handler(CommandHandler("ai", ai_command))
+    app.add_handler(CommandHandler("font", font_command))
+    app.add_handler(CommandHandler(["bot", "maintenance"], bot_command))
+    app.add_handler(CommandHandler(["clearchat", "clearhistory"], clearchat_command))
     app.add_handler(ChatJoinRequestHandler(handle_chat_join_request))
     app.add_handler(CallbackQueryHandler(verify_join_callback, pattern=r"^verify_join$"))
     app.add_handler(CallbackQueryHandler(ai_toggle_callback, pattern=r"^ai_toggle:(on|off)$"))
+    app.add_handler(CallbackQueryHandler(bot_toggle_callback, pattern=r"^bot_toggle:(on|off)$"))
+    app.add_handler(CallbackQueryHandler(font_select_callback, pattern=r"^font_select:[a-z_]+$"))
+    app.add_handler(CallbackQueryHandler(clearchat_callback, pattern=r"^clearchat:(all|cancel)$"))
     app.add_handler(
         CallbackQueryHandler(
             chat_session_callback,
-            pattern=r"^(chat_select:\d+|chat_details:\d+|chat_history:\d+|chat_remove:\d+|chat_exit)$",
+            pattern=r"^(chat_select:\d+|chat_details:\d+|chat_history:\d+|chat_clearchat:\d+|chat_remove:\d+|chat_exit)$",
         )
     )
     app.add_handler(MessageHandler(file_filter, handle_user_file))
