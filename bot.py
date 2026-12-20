@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass
 
 from dotenv import load_dotenv
+import httpx
 from telegram import (
     BotCommand,
     BotCommandScopeChat,
@@ -58,6 +59,11 @@ class BotConfig:
     required_channel_link: str = ""
     storage_channel: str = ""
     owner_username: str = "@ASTRAFUDBOT"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
+    openai_api_key: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = "gpt-4o-mini"
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -84,6 +90,14 @@ class BotConfig:
             required_channel_link = f"https://t.me/{required_channel.lstrip('@')}"
         storage_channel = os.getenv("STORAGE_CHANNEL", "").strip()
         owner_username = os.getenv("OWNER_USERNAME", "@ASTRAFUDBOT").strip() or "@ASTRAFUDBOT"
+        gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        openai_base_url = (
+            os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+            or "https://api.openai.com/v1"
+        )
+        openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
 
         return cls(
             token=token,
@@ -94,6 +108,11 @@ class BotConfig:
             required_channel_link=required_channel_link,
             storage_channel=storage_channel,
             owner_username=owner_username,
+            gemini_api_key=gemini_api_key,
+            gemini_model=gemini_model,
+            openai_api_key=openai_api_key,
+            openai_base_url=openai_base_url,
+            openai_model=openai_model,
         )
 
 
@@ -366,6 +385,7 @@ def _build_main_reply_keyboard(is_admin: bool) -> ReplyKeyboardMarkup:
             [KeyboardButton("👥 Users List"), KeyboardButton("🚪 Exit Chat")],
             [KeyboardButton("🎟 Create Redeem Code"), KeyboardButton("💎 Plans & Pricing")],
             [KeyboardButton("💳 Credits"), KeyboardButton("🎁 Referral")],
+            [KeyboardButton("📢 Broadcast All"), KeyboardButton("🤖 AI Auto-Reply")],
             [KeyboardButton("❓ Help")],
         ]
     else:
@@ -601,6 +621,9 @@ async def handle_user_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     store: RequestStore = context.bot_data["store"]
 
     if is_admin_user(update.effective_chat.id, config, store):
+        if context.user_data.pop("awaiting_broadcast", None):
+            await _broadcast_to_all_users(message, context, source_message=message)
+            return
         if message.reply_to_message:
             await handle_admin_reply(update, context)
             return
@@ -760,6 +783,290 @@ async def handle_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
 
 
+async def _generate_ai_reply(
+    user_id: int,
+    user_message: str,
+    config: BotConfig,
+    store: RequestStore,
+) -> str | None:
+    """Generate a concise AI assistant reply for a user when admin is away."""
+    if not config.gemini_api_key and not config.openai_api_key:
+        return None
+
+    credits = store.get_credits(user_id)
+    history = store.get_user_history(user_id)[-6:]
+    history_lines = []
+    for entry in history:
+        role = "User" if entry["direction"].startswith("user_") else "Admin"
+        history_lines.append(f"{role}: {entry['content']}")
+    history_context = "\n".join(history_lines) if history_lines else "No prior messages."
+
+    system_prompt = (
+        f"You are the real human owner/admin of 🌌 ASTRA FUD (handle: {config.owner_username}), replying directly to a customer on Telegram. "
+        "IMPORTANT: Sound 100% like a real, friendly human admin — NEVER sound like an AI, chatbot, or customer-care script. "
+        "Do NOT use robotic phrases like 'I am here to help', 'How may I assist you', or numbered corporate lists. "
+        "Match the user's language (casual Hinglish, Hindi, or English — e.g. 'Haan bhai', 'Bilkul', 'Bhej do', 'Sure bro'). "
+        "Keep replies short (1-3 lines), natural, and use pretty emojis tastefully (✨🚀💎🔥😎👍). "
+        "Do not use HTML or markdown tags in your text.\n"
+        "Facts you know:\n"
+        "- /start gives 1 free welcome credit.\n"
+        f"- /apk submits an APK/file for modification (1 credit, takes ~{config.process_time_minutes} min).\n"
+        "- /plans shows pricing, /credits checks balance, /redeem <code> claims a code, /referral gives +1 credit per invite.\n"
+        f"- For custom deals/payments, tell them to message {config.owner_username} or use /contact.\n"
+        f"- This user currently has {credits} credit(s)."
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            if config.gemini_api_key:
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{config.gemini_model}:generateContent?key={config.gemini_api_key}"
+                )
+                payload = {
+                    "system_instruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "text": (
+                                        f"Recent conversation:\n{history_context}\n\n"
+                                        f"Latest user message:\n{user_message}"
+                                    )
+                                }
+                            ],
+                        }
+                    ],
+                    "generationConfig": {"temperature": 0.6, "maxOutputTokens": 250},
+                }
+                resp = await client.post(url, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts") or []
+                    text = "".join(p.get("text", "") for p in parts).strip()
+                    if text:
+                        return text
+                return None
+
+            if config.openai_api_key:
+                url = f"{config.openai_base_url}/chat/completions"
+                headers = {"Authorization": f"Bearer {config.openai_api_key}"}
+                payload = {
+                    "model": config.openai_model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Recent conversation:\n{history_context}\n\n"
+                                f"Latest user message:\n{user_message}"
+                            ),
+                        },
+                    ],
+                    "temperature": 0.6,
+                    "max_tokens": 250,
+                }
+                resp = await client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                choices = data.get("choices") or []
+                if choices:
+                    text = (choices[0].get("message", {}).get("content") or "").strip()
+                    if text:
+                        return text
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        logger.warning("AI reply generation failed: %s", exc)
+    return None
+
+
+def _ai_status_keyboard(enabled: bool) -> InlineKeyboardMarkup:
+    label = "🔴 Turn AI OFF" if enabled else "🟢 Turn AI ON"
+    action = "ai_toggle:off" if enabled else "ai_toggle:on"
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=action)]])
+
+
+async def ai_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command `/ai [on|off]` to toggle AI auto-reply when admin is away."""
+    message = update.message
+    if not message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore = context.bot_data["store"]
+    if not is_admin_user(update.effective_chat.id, config, store):
+        await ensure_channel_joined(update, context)
+        return
+
+    args = getattr(context, "args", None) or []
+    arg = args[0].strip().lower() if args else ""
+    has_key = bool(config.gemini_api_key or config.openai_api_key)
+
+    if arg in {"on", "enable", "start"}:
+        if not has_key:
+            await message.reply_text(
+                "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐀𝐈 𝐒𝐄𝐓𝐔𝐏 ✦ 🌌\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "⚠️ 𝐀𝐏𝐈 𝐊𝐞𝐲 𝐌𝐢𝐬𝐬𝐢𝐧𝐠!\n"
+                "🔑 Set `GEMINI_API_KEY` (or `OPENAI_API_KEY`) in `.env` / Render Environment Variables first."
+            )
+            return
+        store.set_ai_enabled(True)
+        await message.reply_text(
+            "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐀𝐈 𝐌𝐎𝐃𝐄 ✦ 🌌\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "🤖 𝐀𝐈 𝐀𝐮𝐭𝐨-𝐑𝐞𝐩𝐥𝐲: 𝐎𝐍 🟢\n"
+            "✨ Jab aap 1-on-1 chat me nahi honge, AI khud users se pyaar se baat karega!"
+        )
+        return
+
+    if arg in {"off", "disable", "stop"}:
+        store.set_ai_enabled(False)
+        await message.reply_text(
+            "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐀𝐈 𝐌𝐎𝐃𝐄 ✦ 🌌\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "🔴 𝐀𝐈 𝐀𝐮𝐭𝐨-𝐑𝐞𝐩𝐥𝐲: 𝐎𝐅𝐅\n"
+            "💬 Ab sirf aap manually reply karenge."
+        )
+        return
+
+    enabled = store.is_ai_enabled()
+    key_note = "✅ 𝐀𝐏𝐈 𝐊𝐞𝐲 𝐂𝐨𝐧𝐧𝐞𝐜𝐭𝐞𝐝" if has_key else "⚠️ 𝐌𝐢𝐬𝐬𝐢𝐧𝐠 GEMINI_API_KEY / OPENAI_API_KEY"
+    await message.reply_text(
+        "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐀𝐈 𝐌𝐎𝐃𝐄 ✦ 🌌\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🤖 𝐒𝐭𝐚𝐭𝐮𝐬: {'𝐎𝐍 🟢' if enabled else '𝐎𝐅𝐅 🔴'}\n"
+        f"🔑 {key_note}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "💡 𝐍𝐨𝐭𝐞: Agar aap `/users` se 1-on-1 chat start karte hain, to us user ke liye AI chup rahega.",
+        reply_markup=_ai_status_keyboard(enabled),
+    )
+
+
+async def ai_toggle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle inline button clicks to toggle AI auto-reply."""
+    query = update.callback_query
+    if not query or not query.from_user or not query.data:
+        return
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore = context.bot_data["store"]
+    if not is_admin_user(query.from_user.id, config, store):
+        await query.answer("Admin only.", show_alert=True)
+        return
+
+    turn_on = query.data == "ai_toggle:on"
+    if turn_on and not (config.gemini_api_key or config.openai_api_key):
+        await query.answer("Set GEMINI_API_KEY or OPENAI_API_KEY first!", show_alert=True)
+        return
+
+    store.set_ai_enabled(turn_on)
+    await query.answer(f"AI Auto-Reply {'ON 🟢' if turn_on else 'OFF 🔴'}")
+    await query.edit_message_text(
+        "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐀𝐈 𝐌𝐎𝐃𝐄 ✦ 🌌\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🤖 𝐀𝐈 𝐀𝐮𝐭𝐨-𝐑𝐞𝐩𝐥𝐲: {'𝐎𝐍 🟢' if turn_on else '𝐎𝐅𝐅 🔴'}",
+        reply_markup=_ai_status_keyboard(turn_on),
+    )
+
+
+async def _broadcast_to_all_users(
+    reply_target: Message,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    text_override: str | None = None,
+    source_message: Message | None = None,
+) -> None:
+    """Broadcast a text or media/file message to all recorded non-admin users."""
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore = context.bot_data["store"]
+    recipients = [
+        u["user_id"]
+        for u in store.list_users()
+        if not is_admin_user(u["user_id"], config, store)
+    ]
+    if not recipients:
+        await reply_target.reply_text(
+            "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐁𝐑𝐎𝐀𝐃𝐂𝐀𝐒𝐓 ✦ 🌌\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "😕 Abhi koi user nahi mila broadcast karne ke liye."
+        )
+        return
+
+    sent_count = 0
+    failed_count = 0
+    for uid in recipients:
+        try:
+            if text_override is not None:
+                await context.bot.send_message(chat_id=uid, text=text_override)
+                store.add_user_history(uid, "admin_chat", text_override)
+            elif source_message is not None:
+                await source_message.copy(chat_id=uid)
+                history_label = (
+                    source_message.text
+                    or f"{_describe_file(source_message)}"
+                    + (f" ({source_message.caption})" if getattr(source_message, "caption", None) else "")
+                )
+                store.add_user_history(uid, "admin_chat", history_label)
+            sent_count += 1
+        except TelegramError as exc:
+            failed_count += 1
+            logger.warning("Broadcast failed for user %s: %s", uid, exc)
+
+    summary = (
+        "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐁𝐑𝐎𝐀𝐃𝐂𝐀𝐒𝐓 𝐃𝐎𝐍𝐄 ✦ 🌌\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"✅ Sent: {sent_count}/{len(recipients)}"
+    )
+    if failed_count:
+        summary += f"\n❌ Failed: {failed_count}"
+    summary += "\n━━━━━━━━━━━━━━━━━━━━\n🚀 𝐒𝐚𝐛𝐤𝐨 𝐦𝐞𝐬𝐬𝐚𝐠𝐞 𝐩𝐚𝐡𝐮𝐧𝐜𝐡 𝐠𝐚𝐲𝐚!"
+    await reply_target.reply_text(summary)
+
+
+async def all_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command `/all [message]` to broadcast a message or file to all users."""
+    message = update.message
+    if not message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    store: RequestStore | None = context.bot_data.get("store")
+    if not is_admin_user(update.effective_chat.id, config, store):
+        await ensure_channel_joined(update, context)
+        return
+
+    raw_text = message.text or ""
+    parts = raw_text.split(None, 1)
+    body = parts[1].strip() if len(parts) > 1 else ""
+
+    if body:
+        context.user_data.pop("awaiting_broadcast", None)
+        await _broadcast_to_all_users(message, context, text_override=body)
+        return
+
+    if message.reply_to_message:
+        context.user_data.pop("awaiting_broadcast", None)
+        replied = message.reply_to_message
+        if getattr(replied, "text", None) and not any(
+            getattr(replied, attr, None)
+            for attr in ("document", "photo", "video", "audio", "voice")
+        ):
+            await _broadcast_to_all_users(message, context, text_override=replied.text)
+        else:
+            await _broadcast_to_all_users(message, context, source_message=replied)
+        return
+
+    context.user_data.pop("awaiting_redeem_credits", None)
+    context.user_data["awaiting_broadcast"] = True
+    await message.reply_text(
+        "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐁𝐑𝐎𝐀𝐃𝐂𝐀𝐒𝐓 𝐌𝐎𝐃𝐄 ✦ 🌌\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "📢 𝐁𝐫𝐨𝐚𝐝𝐜𝐚𝐬𝐭 𝐌𝐨𝐝𝐞 𝐀𝐜𝐭𝐢𝐯𝐞!\n"
+        "✨ Ab jo bhi text, photo, ya APK/file bhejoge wo sabhi users ko ek saath jayega.\n"
+        "❌ Rokne ke liye /cancel bhejo."
+    )
+
+
 async def send_to_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Allow the admin to message a user directly via `/send <user_id> <message>`."""
     message = update.message
@@ -795,30 +1102,56 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if is_admin_user(update.effective_chat.id, config, store):
         if text_cmd == "👥 Users List":
             context.user_data.pop("awaiting_redeem_credits", None)
+            context.user_data.pop("awaiting_broadcast", None)
             await users_command(update, context)
             return
         if text_cmd == "🚪 Exit Chat":
             context.user_data.pop("awaiting_redeem_credits", None)
+            context.user_data.pop("awaiting_broadcast", None)
             await exit_chat_command(update, context)
             return
         if text_cmd == "🎟 Create Redeem Code":
+            context.user_data.pop("awaiting_broadcast", None)
             await makecode_command(update, context)
+            return
+        if text_cmd == "📢 Broadcast All":
+            context.user_data.pop("awaiting_redeem_credits", None)
+            context.user_data["awaiting_broadcast"] = True
+            await message.reply_text(
+                "🌌 ✦ 𝐀𝐒𝐓𝐑𝐀 𝐅𝐔𝐃 — 𝐁𝐑𝐎𝐀𝐃𝐂𝐀𝐒𝐓 𝐌𝐎𝐃𝐄 ✦ 🌌\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "📢 𝐁𝐫𝐨𝐚𝐝𝐜𝐚𝐬𝐭 𝐌𝐨𝐝𝐞 𝐀𝐜𝐭𝐢𝐯𝐞!\n"
+                "✨ Ab jo bhi text, photo, ya APK/file bhejoge wo sabhi users ko ek saath jayega.\n"
+                "❌ Rokne ke liye /cancel bhejo."
+            )
+            return
+        if text_cmd == "🤖 AI Auto-Reply":
+            context.user_data.pop("awaiting_redeem_credits", None)
+            context.user_data.pop("awaiting_broadcast", None)
+            await ai_command(update, context)
             return
         if text_cmd == "💎 Plans & Pricing":
             context.user_data.pop("awaiting_redeem_credits", None)
+            context.user_data.pop("awaiting_broadcast", None)
             await plans_command(update, context)
             return
         if text_cmd == "❓ Help":
             context.user_data.pop("awaiting_redeem_credits", None)
+            context.user_data.pop("awaiting_broadcast", None)
             await help_command(update, context)
             return
         if text_cmd == "💳 Credits":
             context.user_data.pop("awaiting_redeem_credits", None)
+            context.user_data.pop("awaiting_broadcast", None)
             await credits_command(update, context)
             return
         if text_cmd == "🎁 Referral":
             context.user_data.pop("awaiting_redeem_credits", None)
+            context.user_data.pop("awaiting_broadcast", None)
             await referral_command(update, context)
+            return
+        if context.user_data.pop("awaiting_broadcast", None):
+            await _broadcast_to_all_users(message, context, text_override=message.text)
             return
         if context.user_data.get("awaiting_redeem_credits"):
             await _process_makecode_input(message, context, store, text_cmd)
@@ -907,6 +1240,34 @@ async def handle_other_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 )
         except TelegramError as exc:
             logger.warning("Failed to forward chat to admin %s: %s", admin_id, exc)
+
+    if store.is_ai_enabled() and not store.has_any_active_chat_for(update.effective_chat.id):
+        ai_reply = await _generate_ai_reply(
+            update.effective_chat.id,
+            message.text or "",
+            config,
+            store,
+        )
+        if ai_reply:
+            try:
+                await message.reply_text(
+                    f"<b>{html.escape(ai_reply)}</b>",
+                    parse_mode="HTML",
+                )
+                store.add_user_history(update.effective_chat.id, "admin_chat", f"[AI] {ai_reply}")
+                for admin_id in get_all_admins(config, store):
+                    admin_active = store.get_active_chat(admin_id)
+                    if admin_active is not None and admin_active != update.effective_chat.id:
+                        continue
+                    try:
+                        await context.bot.send_message(
+                            chat_id=admin_id,
+                            text=f"🤖 AI replied to {user_label} (ID: {update.effective_chat.id}):\n{ai_reply}",
+                        )
+                    except TelegramError:
+                        pass
+            except TelegramError as exc:
+                logger.warning("Failed to send AI reply to user %s: %s", update.effective_chat.id, exc)
 
 
 async def credits_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1035,6 +1396,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "├ 🔻 /demote <id> — Remove a promoted Admin\n"
             "├ 🛡 /admins — List all Admins\n"
             "├ ✉️ /send <id> <msg> — Direct message a user\n"
+            "├ 📢 /all <msg> — Broadcast message/file to all users\n"
+            "├ 🤖 /ai [on|off] — Toggle AI auto-reply when away\n"
             "└ 🚪 /exit — Exit active 1-on-1 chat\n"
         )
     text += "━━━━━━━━━━━━━━━━━━━━\n✨ Send a message to chat or use /apk to submit a file!"
@@ -1504,6 +1867,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     had_pending = bool(
         context.user_data.pop("awaiting_redeem_code", None)
         or context.user_data.pop("awaiting_redeem_credits", None)
+        or context.user_data.pop("awaiting_broadcast", None)
     )
     await message.reply_text("❌ Cancelled." if had_pending else "Nothing to cancel.")
 
@@ -1661,6 +2025,8 @@ def _get_admin_commands() -> list[BotCommand]:
         BotCommand("demote", "Remove promoted Admin: /demote <id>"),
         BotCommand("admins", "List all Admins"),
         BotCommand("send", "Direct message: /send <id> <text>"),
+        BotCommand("all", "Broadcast to all users: /all <text>"),
+        BotCommand("ai", "Toggle AI auto-reply: /ai [on|off]"),
         BotCommand("exit", "Exit current 1-on-1 chat"),
     ]
 
@@ -1723,8 +2089,11 @@ def build_application(config: BotConfig) -> Application:
     app.add_handler(CommandHandler(["users", "chats", "list"], users_command))
     app.add_handler(CommandHandler("exit", exit_chat_command))
     app.add_handler(CommandHandler(["send", "reply"], send_to_user_command))
+    app.add_handler(CommandHandler(["all", "broadcast"], all_command))
+    app.add_handler(CommandHandler("ai", ai_command))
     app.add_handler(ChatJoinRequestHandler(handle_chat_join_request))
     app.add_handler(CallbackQueryHandler(verify_join_callback, pattern=r"^verify_join$"))
+    app.add_handler(CallbackQueryHandler(ai_toggle_callback, pattern=r"^ai_toggle:(on|off)$"))
     app.add_handler(
         CallbackQueryHandler(
             chat_session_callback,
