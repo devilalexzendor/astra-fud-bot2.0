@@ -69,6 +69,8 @@ class RequestStore:
         self._awaiting_apk: set[int] = set()
         self._redeem_codes: dict[str, RedeemCodeRecord] = {}
         self._ai_enabled: bool = False
+        self._font_style: str = "bold_serif"
+        self._bot_enabled: bool = True
         self._load()
 
     def _load(self) -> None:
@@ -98,6 +100,10 @@ class RequestStore:
                 if isinstance(raw.get("redeem_codes"), dict):
                     self._redeem_codes = raw["redeem_codes"]
                 self._ai_enabled = bool(raw.get("ai_enabled", False))
+                font_style = raw.get("font_style")
+                if isinstance(font_style, str) and font_style:
+                    self._font_style = font_style
+                self._bot_enabled = bool(raw.get("bot_enabled", True))
             else:
                 self._data = raw
         except (json.JSONDecodeError, OSError, ValueError):
@@ -115,6 +121,8 @@ class RequestStore:
             "awaiting_apk": sorted(self._awaiting_apk),
             "redeem_codes": self._redeem_codes,
             "ai_enabled": self._ai_enabled,
+            "font_style": self._font_style,
+            "bot_enabled": self._bot_enabled,
         }
         self.path.write_text(
             json.dumps(payload, indent=2),
@@ -270,6 +278,24 @@ class RequestStore:
         """Return True if AI auto-reply mode is enabled."""
         return self._ai_enabled
 
+    def set_font_style(self, style: str) -> None:
+        """Persist the admin-selected stylish font preset."""
+        self._font_style = style
+        self._save()
+
+    def get_font_style(self) -> str:
+        """Return the active stylish font preset."""
+        return self._font_style
+
+    def set_bot_enabled(self, enabled: bool) -> None:
+        """Enable or disable the bot for non-admin users (maintenance mode)."""
+        self._bot_enabled = bool(enabled)
+        self._save()
+
+    def is_bot_enabled(self) -> bool:
+        """Return True if the bot is active for users (False = maintenance mode)."""
+        return self._bot_enabled
+
     def add_admin(self, user_id: int) -> None:
         """Promote a user ID to bot admin."""
         if user_id not in self._admins:
@@ -343,6 +369,52 @@ class RequestStore:
     def get_user_history(self, user_id: int) -> list[HistoryEntry]:
         """Return the separate chat and file history for a specific user."""
         return list(self._user_history.get(str(user_id), []))
+
+    def clear_chat_history(self, user_id: int | None = None, *, keep_files: bool = True) -> int:
+        """Clear chat history for one user or all users while keeping DB & optionally APK records.
+
+        Returns the number of removed history entries.
+        """
+        removed_count = 0
+        target_keys = [str(user_id)] if user_id is not None else list(self._user_history.keys())
+        for key in target_keys:
+            entries = self._user_history.get(key)
+            if not entries:
+                continue
+            if keep_files:
+                kept = [e for e in entries if e.get("direction") in {"user_file", "admin_file"}]
+                removed_count += len(entries) - len(kept)
+                if kept:
+                    self._user_history[key] = kept
+                else:
+                    self._user_history.pop(key, None)
+            else:
+                removed_count += len(entries)
+                self._user_history.pop(key, None)
+        if removed_count:
+            self._save()
+        return removed_count
+
+    def get_user_apk_statuses(self, user_id: int) -> list[dict[str, object]]:
+        """Return each submitted APK/file for `user_id` with its FUD delivery status."""
+        entries = self._user_history.get(str(user_id), [])
+        user_files = [e for e in entries if e.get("direction") == "user_file"]
+        admin_files = [e for e in entries if e.get("direction") == "admin_file"]
+        delivered_count = len(admin_files)
+
+        result: list[dict[str, object]] = []
+        for idx, item in enumerate(user_files):
+            delivered = idx < delivered_count
+            delivered_at = admin_files[idx].get("timestamp", "") if delivered else ""
+            result.append(
+                {
+                    "timestamp": item.get("timestamp", ""),
+                    "content": item.get("content", ""),
+                    "delivered": delivered,
+                    "delivered_at": delivered_at,
+                }
+            )
+        return result
 
     def create_redeem_code(
         self,
