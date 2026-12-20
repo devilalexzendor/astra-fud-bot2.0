@@ -68,6 +68,7 @@ class RequestStore:
         self._admins: set[int] = set()
         self._awaiting_apk: set[int] = set()
         self._redeem_codes: dict[str, RedeemCodeRecord] = {}
+        self._ai_enabled: bool = False
         self._load()
 
     def _load(self) -> None:
@@ -96,6 +97,7 @@ class RequestStore:
                 self._awaiting_apk = {int(uid) for uid in raw.get("awaiting_apk", [])}
                 if isinstance(raw.get("redeem_codes"), dict):
                     self._redeem_codes = raw["redeem_codes"]
+                self._ai_enabled = bool(raw.get("ai_enabled", False))
             else:
                 self._data = raw
         except (json.JSONDecodeError, OSError, ValueError):
@@ -112,6 +114,7 @@ class RequestStore:
             "admins": sorted(self._admins),
             "awaiting_apk": sorted(self._awaiting_apk),
             "redeem_codes": self._redeem_codes,
+            "ai_enabled": self._ai_enabled,
         }
         self.path.write_text(
             json.dumps(payload, indent=2),
@@ -257,6 +260,15 @@ class RequestStore:
     def has_any_active_chat_for(self, user_id: int) -> bool:
         """Return True if any admin currently has an active 1-on-1 chat with user_id."""
         return user_id in self._active_chats.values()
+
+    def set_ai_enabled(self, enabled: bool) -> None:
+        """Enable or disable AI auto-reply mode."""
+        self._ai_enabled = bool(enabled)
+        self._save()
+
+    def is_ai_enabled(self) -> bool:
+        """Return True if AI auto-reply mode is enabled."""
+        return self._ai_enabled
 
     def add_admin(self, user_id: int) -> None:
         """Promote a user ID to bot admin."""
